@@ -18,7 +18,7 @@ import {
     getState, saveState, hasChat, esc, cap, describeKind, castList, cardTags, activeTagProfile,
     storyNow, presentNames, sceneState, loadPool, startEvent, onReply, advance, finish, liveCount, pull,
     saveEventToBook, readBookSettings, writeBookSettings, buildInjection, updateInjection, commit,
-    editEvent, writeEventToBook, bookRef, replyRounds,
+    editEvent, writeEventToBook, bookRef, replyRounds, PROFILE_PRESET,
     approvePending, dropPending, rerollPending, recordHistory, resolveHistoryBook,
 } from './core.js';
 import { invalidateLore } from './lore.js';
@@ -94,140 +94,272 @@ function addMenuItem() {
     $('#lw_menu').on('click', openPopup);
 }
 
+/** Connection profiles as [id, label, why-not-usable]. Profiles SillyTavern won't send through are listed but disabled, with the reason. */
 function profileOptions() {
-    let list = [];
-    try { list = ctx().ConnectionManagerRequestService?.getSupportedProfiles?.() ?? []; } catch { list = []; }
-    return [['', 'Same as the chat'], ...list.map(p => [p.id, p.name])];
+    const c = ctx();
+    const svc = c.ConnectionManagerRequestService;
+    let all = [];
+    try { all = c.extensionSettings?.connectionManager?.profiles ?? []; } catch { all = []; }
+    if (!svc || c.extensionSettings?.disabledExtensions?.includes('connection-manager')) return [['', 'Same as the chat']];
+    const rows = all.map(p => {
+        let why = '';
+        try { if (!svc.isProfileSupported?.(p)) why = !p.api ? 'no API saved' : 'API not supported'; } catch { why = 'not usable'; }
+        return [p.id, p.name || '(unnamed)', why];
+    }).sort((a, b) => (!!a[2] - !!b[2]) || a[1].localeCompare(b[1]));
+    return [['', 'Same as the chat'], ...rows];
+}
+
+/** The chosen connection profile, the kind of completion it uses, and the presets available for that kind. */
+function connectionInfo(profileId) {
+    const c = ctx();
+    if (!profileId) return null;
+    const prof = c.extensionSettings?.connectionManager?.profiles?.find(p => p.id === profileId);
+    if (!prof) return { missing: true };
+    const type = c.CONNECT_API_MAP?.[prof.api]?.selected ?? '';
+    let names = [];
+    try { names = c.getPresetManager?.(type)?.getAllPresets?.() ?? []; } catch { names = []; }
+    names = [...new Set(names.filter(n => n && n !== '<None>'))];
+    const kind = type === 'openai' ? 'Chat completion' : type === 'textgenerationwebui' ? 'Text completion' : '';
+    return { prof, type, kind, names };
+}
+
+/** Fill the preset dropdown for the chosen profile, and the line saying what generated events will use. */
+function renderConnection() {
+    const sel = $('#lw_preset');
+    if (!sel.length) return;
+    const profiles = profileOptions();
+    $('#lw_profile').html(profiles.map(([v, l, why]) => `<option value="${esc(v)}"${why && v !== settings.genProfile ? ' disabled' : ''}>${esc(l)}${why ? ` (${why})` : ''}</option>`).join(''));
+    if (settings.genProfile && !profiles.some(([v]) => v === settings.genProfile)) {
+        $('#lw_profile').append(`<option value="${esc(settings.genProfile)}">(missing profile)</option>`);
+    }
+    $('#lw_profile').val(settings.genProfile);
+
+    const info = connectionInfo(settings.genProfile);
+    const cur = settings.genPreset ?? '';
+    const opts = [['', 'None: API defaults']];
+    if (info && !info.missing) {
+        opts.push([PROFILE_PRESET, `The profile's own${info.prof.preset ? ` (${info.prof.preset})` : ' (none set)'}`]);
+        for (const n of info.names) opts.push([n, n]);
+        if (cur && cur !== PROFILE_PRESET && !info.names.includes(cur)) opts.push([cur, `${cur} (not found)`]);
+    }
+    sel.html(opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join(''));
+    sel.val(opts.some(([v]) => v === cur) ? cur : '');
+    sel.prop('disabled', !info || info.missing);
+    $('#lw_preset_row').toggleClass('is-disabled', !info || info.missing);
+
+    let line;
+    if (!info) line = 'Using the chat\'s own connection and settings. Pick a profile to give generated events their own model and preset.';
+    else if (info.missing) line = 'That connection profile no longer exists; generated events will fail until you pick another.';
+    else {
+        const p = cur === PROFILE_PRESET ? (info.prof.preset || 'none') : cur || 'API defaults';
+        line = `${info.kind || 'Unknown API'}${info.prof.model ? ` · ${info.prof.model}` : ''} · preset: ${p}`;
+        if (info.kind === 'Chat completion' && cur) line += '. Only its generation settings (temperature and the like) are used, not its prompts.';
+    }
+    const chosen = profiles.find(([v]) => v === settings.genProfile);
+    if (chosen?.[2]) line = `"${chosen[1]}" can't be used: ${chosen[2]}. In Connection Profiles, select it, tick API in the fields to save, and update it.`;
+    else if (profiles.some(([, , why]) => why === 'no API saved')) line += ' Greyed-out profiles were saved without their API; re-save them with API ticked to use them here.';
+    $('#lw_conn_note').text(line);
 }
 
 function renderTagRows() {
     const tags = (ctx().tags ?? []).map(t => t.name).filter(Boolean).sort((a, b) => a.localeCompare(b));
     const rows = (settings.tagProfiles ?? []).map((p, i) => `
         <div class="lw-tagrow" data-i="${i}">
-            <select class="text_pole" data-tp="tag"><option value="">Pick a tag…</option>${tags.map(t => `<option ${t === p.tag ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
-            <label class="lw-mini" title="A new event about once every … replies (empty = default)">every<input class="text_pole lw-num" type="number" min="1" max="200" data-tp="everyN" value="${esc(p.everyN ?? '')}"></label>
-            ${TIERS.map(t => `<label class="lw-mini" title="${TIER_LABEL[t]} weight (empty = default)"><i class="fa-solid ${TIER_ICON[t]}"></i><input class="text_pole lw-num" type="number" min="0" max="100" data-tp="w.${t}" value="${esc(p.weights?.[t] ?? '')}"></label>`).join('')}
-            <span class="lw-mini lw-muted" title="World severity weights (empty = default)">sev</span>
-            ${SEVERITIES.map(sv => `<label class="lw-mini" title="${cap(sv)} weight (empty = default)">${sv[0].toUpperCase()}<input class="text_pole lw-num" type="number" min="0" max="100" data-tp="s.${sv}" value="${esc(p.severity?.[sv] ?? '')}"></label>`).join('')}
-            <label class="checkbox_label lw-mini" title="No new events at all for cards with this tag"><input type="checkbox" data-tp="quiet" ${p.quiet ? 'checked' : ''}><span>quiet</span></label>
-            <div class="menu_button fa-solid fa-trash-can" data-tp-del title="Remove"></div>
+            <div class="lw-tagrow-head">
+                <i class="fa-solid fa-tag lw-p-icon"></i>
+                <select class="text_pole" data-tp="tag"><option value="">Pick a tag…</option>${tags.map(t => `<option ${t === p.tag ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+                <label class="checkbox_label lw-mini" title="No new events at all for cards with this tag"><input type="checkbox" data-tp="quiet" ${p.quiet ? 'checked' : ''}><span>Quiet</span></label>
+                <div class="menu_button lw-p-icon-btn" data-tp-del title="Remove"><i class="fa-solid fa-trash-can"></i></div>
+            </div>
+            <div class="lw-tagrow-fields">
+                <label class="lw-mini" title="A new event about once every … replies (empty = default)">every<input class="text_pole lw-num" type="number" min="1" max="200" data-tp="everyN" value="${esc(p.everyN ?? '')}"></label>
+                ${TIERS.map(t => `<label class="lw-mini" title="${TIER_LABEL[t]} weight (empty = default)"><i class="fa-solid ${TIER_ICON[t]}"></i><input class="text_pole lw-num" type="number" min="0" max="100" data-tp="w.${t}" value="${esc(p.weights?.[t] ?? '')}"></label>`).join('')}
+                ${SEVERITIES.map(sv => `<label class="lw-mini" title="World severity: ${cap(sv)} weight (empty = default)">${sv[0].toUpperCase()}<input class="text_pole lw-num" type="number" min="0" max="100" data-tp="s.${sv}" value="${esc(p.severity?.[sv] ?? '')}"></label>`).join('')}
+            </div>
         </div>`).join('');
-    $('#lw_tag_rows').html(rows || '<small class="lw-muted">No per-tag mixes yet.</small>');
+    $('#lw_tag_rows').html(rows || '<div class="lw-p-empty">No per-tag mixes yet.</div>');
 }
+
+/** The status card at the top of the panel: on/off, what's running in this chat, and whether scene sense is holding. */
+function renderPanelCard() {
+    const card = $('#lw_p_card');
+    if (!card.length) return;
+    const on = !!settings.enabled;
+    const st = hasChat() ? getState() : null;
+    let held = false;
+    try { held = !!(st && sceneState().held); } catch { held = false; }
+    const gen = isGenerating();
+    card.toggleClass('is-off', !on);
+    $('#lw_p_badge')
+        .text(!on ? 'Off' : held ? 'Held' : 'On')
+        .toggleClass('is-off', !on)
+        .toggleClass('is-held', on && held);
+    const active = st?.active ?? [];
+    const pending = st?.pending ?? [];
+    const chips = [
+        ...pending.map(ev => `<span class="lw-p-chip is-pending" title="Waiting for your OK"><i class="fa-solid fa-circle-question"></i>${esc(ev.title)}</span>`),
+        ...active.map(ev => `<span class="lw-p-chip lw-${ev.tier}${ev.stage === 'resolved' ? ' is-over' : ''}" title="${esc(TIER_LABEL[ev.tier] ?? '')} · ${esc(cap(ev.stage))}"><i class="fa-solid ${ev.pulled ? 'fa-flag' : TIER_ICON[ev.tier]}"></i>${esc(ev.title)}</span>`),
+    ];
+    if (gen) chips.push('<span class="lw-p-chip is-writing"><i class="fa-solid fa-feather-pointed fa-beat-fade"></i>Writing…</span>');
+    $('#lw_p_strip').html(chips.join('') || `<span class="lw-p-strip-empty">${st ? 'Nothing happening in the background yet' : 'Open a chat to see its events'}</span>`);
+    const parts = [];
+    if (!st) parts.push('No chat open');
+    else {
+        parts.push(`${active.length} running`);
+        if (pending.length) parts.push(`${pending.length} waiting for your OK`);
+        parts.push(`about one every ${settings.everyN} replies`);
+        if (held) parts.push('scene sense is holding new events');
+    }
+    $('#lw_p_line').text(parts.join(' · '));
+    $('#lw_open').toggleClass('disabled', !st);
+}
+
+/** One collapsible group in the panel, styled like Mode Switcher's cards. */
+const group = (id, icon, title, sub, body, open = false) => `
+    <details class="lw-p-group" data-g="${id}"${open ? ' open' : ''}>
+        <summary class="lw-p-group-head">
+            <i class="fa-solid ${icon} lw-p-icon"></i>
+            <span class="lw-p-group-text"><span class="lw-p-group-name">${title}</span><span class="lw-p-group-sub">${sub}</span></span>
+            <i class="fa-solid fa-chevron-down lw-p-caret"></i>
+        </summary>
+        <div class="lw-p-list">${body}</div>
+    </details>`;
+
+/** A labelled row with a control on the right. */
+const row = (label, control, title = '') => `<div class="lw-p-row"${title ? ` title="${title}"` : ''}><span class="lw-p-label">${label}</span>${control}</div>`;
+/** A checkbox row. */
+const check = (path, label, title = '') => `<label class="lw-p-row lw-p-check"${title ? ` title="${title}"` : ''}><input type="checkbox" data-lw="${path}"><span class="lw-p-label">${label}</span></label>`;
+const num = (path, min, max, title = '') => `<input class="text_pole lw-num" type="number" min="${min}" max="${max}" data-lw="${path}"${title ? ` title="${title}"` : ''}>`;
+const note = html => `<div class="lw-p-note">${html}</div>`;
+const sub = text => `<div class="lw-p-sub">${text}</div>`;
 
 function addSettingsPanel() {
     const tierRows = TIERS.map(t => `
-        <div class="lw-row">
-            <label class="checkbox_label"><input type="checkbox" data-lw="tiers.${t}.on"><span><i class="fa-solid ${TIER_ICON[t]}"></i> ${TIER_LABEL[t]}</span></label>
-            <input class="text_pole lw-num" type="number" min="0" max="100" data-lw="tiers.${t}.weight" title="Weight: how often this tier is picked compared with the others">
+        <div class="lw-p-row lw-p-tier lw-${t}">
+            <label class="lw-p-check-inline"><input type="checkbox" data-lw="tiers.${t}.on"><i class="fa-solid ${TIER_ICON[t]}"></i><span>${TIER_LABEL[t]}</span></label>
+            ${num(`tiers.${t}.weight`, 0, 100, 'Weight: how often this tier is picked compared with the others')}
         </div>`).join('');
-    const sevRows = SEVERITIES.map(s => `
-        <div class="lw-row"><span>${cap(s)}</span><input class="text_pole lw-num" type="number" min="0" max="100" data-lw="severity.${s}"></div>`).join('');
+    const sevRows = SEVERITIES.map(s => row(cap(s), num(`severity.${s}`, 0, 100))).join('');
     const holdSel = k => `<select class="text_pole lw-sel" data-lw="hold.${k}"><option value="all">Hold all events</option><option value="light">News and Cast only</option><option value="off">Don't hold</option></select>`;
+
     const html = `
     <div class="lw-settings">
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Living World</b>
+                <b><i class="fa-solid fa-earth-europe"></i> Living World</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <div class="menu_button menu_button_icon" id="lw_open"><i class="fa-solid fa-earth-europe"></i> Open for this chat</div>
-                <label class="checkbox_label"><input type="checkbox" data-lw="enabled"><span>Enabled</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="ticker"><span>Show a ticker of current events above the chat</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="tickerMobile"><span>…on phones too</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="toast"><span>Pop-up when an event starts</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="trackerScene"><span>Show events in Tracker Styles' Scene tab</span></label>
-                <div class="lw-row"><span>A new event about once every … replies</span><input class="text_pole lw-num" type="number" min="1" max="200" data-lw="everyN"></div>
-                <div class="lw-row"><span>At least … replies between new events</span><input class="text_pole lw-num" type="number" min="0" max="100" data-lw="minGap"></div>
-                <div class="lw-row" title="If this many replies go by with no new event, one starts for sure. 0 = no limit."><span>One for sure after … replies without one (0 = off)</span><input class="text_pole lw-num" type="number" min="0" max="300" data-lw="maxGap"></div>
-                <div class="lw-row"><span>Background events at the same time (at most)</span><input class="text_pole lw-num" type="number" min="1" max="5" data-lw="maxActive"></div>
-                <div class="lw-row"><span>Event length</span>
-                    <select class="text_pole lw-sel" data-lw="length" data-type="number">
-                        <option value="0.6">Short</option><option value="1">Normal</option><option value="1.6">Long</option>
-                    </select>
+                <label class="checkbox_label lw-p-master"><input type="checkbox" data-lw="enabled"><span>Enabled</span></label>
+
+                <div class="lw-p-card" id="lw_p_card">
+                    <div class="lw-p-card-head">
+                        <i class="fa-solid fa-earth-europe lw-p-card-icon"></i>
+                        <span class="lw-p-card-name">This chat</span>
+                        <span class="lw-p-badge" id="lw_p_badge"></span>
+                    </div>
+                    <div class="lw-p-strip" id="lw_p_strip"></div>
+                    <div class="lw-p-card-line" id="lw_p_line"></div>
+                    <div class="lw-p-card-actions">
+                        <div class="menu_button lw-p-primary" id="lw_open"><i class="fa-solid fa-up-right-from-square"></i><span>Open for this chat</span></div>
+                    </div>
                 </div>
 
-                <h4>Tiers <small class="lw-muted">(weight)</small></h4>
-                ${tierRows}
-                <div class="lw-row"><span>Replies between cosmic events (at least)</span><input class="text_pole lw-num" type="number" min="0" max="2000" data-lw="tiers.cosmic.minApart"></div>
-                <h4>World event severity <small class="lw-muted">(weight)</small></h4>
-                ${sevRows}
-                <label class="checkbox_label"><input type="checkbox" data-lw="reachScene"><span>Let dangerous and cosmic events reach the scene on their own</span></label>
-
-                <h4>Scene sense</h4>
-                <small class="lw-muted">Holds new events (and hides current ones from the prompt) while a scene shouldn't be interrupted. Story hooks are never hidden.</small>
-                <div class="lw-row"><span>Intimate scenes</span>${holdSel('intimate')}</div>
-                <div class="lw-row"><span>Fights and danger</span>${holdSel('combat')}</div>
-                <label class="checkbox_label"><input type="checkbox" data-lw="hold.hide"><span>Hide current background events from the prompt while held</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="hold.useTracker"><span>Use Tracker's state of dress as a sign of an intimate scene</span></label>
-                <div class="lw-row"><span>Messages to look at</span><input class="text_pole lw-num" type="number" min="1" max="6" data-lw="hold.scan"></div>
-                <div class="lw-row"><span>Keyword hits needed</span><input class="text_pole lw-num" type="number" min="1" max="20" data-lw="hold.minHits"></div>
-                <details class="lw-details"><summary>Keywords</summary>
-                    <label>Intimate (comma-separated; a word matches anything starting with it)</label>
-                    <textarea class="text_pole" rows="3" data-lw="hold.keywords.intimate"></textarea>
-                    <label>Fights and danger</label>
-                    <textarea class="text_pole" rows="3" data-lw="hold.keywords.combat"></textarea>
-                    <div class="menu_button menu_button_icon" id="lw_kw_reset"><i class="fa-solid fa-rotate-left"></i> Reset keywords</div>
-                </details>
-
-                <h4>Story awareness</h4>
-                <label class="checkbox_label"><input type="checkbox" data-lw="timeAware"><span>Match the story's time, season and weather (from Tracker)</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="avoidPresent"><span>Keep events away from characters who are in the scene (from Tracker)</span></label>
-
-                <h4>Time skips</h4>
-                <label class="checkbox_label"><input type="checkbox" data-lw="timeSkip.on"><span>Move the world on when Tracker's clock jumps ahead</span></label>
-                <div class="lw-row"><span>Counts as a skip from … hours</span><input class="text_pole lw-num" type="number" min="1" max="240" data-lw="timeSkip.minHours"></div>
-
-                <h4>Follow-ups</h4>
-                <div class="lw-row"><span>Chance an event leads to a follow-up (%)</span><input class="text_pole lw-num" type="number" min="0" max="100" data-lw="followChance"></div>
-                <div class="lw-row"><span>Follow-up comes … to … replies later</span><span><input class="text_pole lw-num" type="number" min="1" max="200" data-lw="followMin"> <input class="text_pole lw-num" type="number" min="1" max="400" data-lw="followMax"></span></div>
-
-                <h4>Your lorebooks</h4>
-                <label class="checkbox_label"><input type="checkbox" data-lw="lore.on"><span>Give generated events people, groups and places from the chat's lorebooks</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="lore.recurring"><span>Remember who turns up, and let them come back</span></label>
-                <div class="lw-row"><span>Cast events about your persona's own people (%)</span><input class="text_pole lw-num" type="number" min="0" max="100" data-lw="personaShare"></div>
-                <small class="lw-muted">Book events can use <code>{{ally}}</code>, <code>{{enemy}}</code>, <code>{{person}}</code>, <code>{{org}}</code>, <code>{{place}}</code> and <code>{{close}}</code> (someone from a cast member's "Key people").</small>
-
-                <h4>Lasting history</h4>
-                <div class="lw-row"><span>When a big event ends</span>
-                    <select class="text_pole lw-sel" data-lw="record.mode"><option value="ask">Offer to record it</option><option value="auto">Record it automatically</option><option value="off">Don't record</option></select></div>
-                <div class="lw-row"><span>Counts as big from</span>
-                    <select class="text_pole lw-sel" data-lw="record.min"><option value="moderate">World · Moderate</option><option value="dangerous">World · Dangerous</option></select></div>
-                <small class="lw-muted">Cosmic events and story hooks always count. Recorded history becomes a keyword entry ("History · …") in the lorebook you choose.</small>
-
-                <h4>World mood</h4>
-                <label class="checkbox_label"><input type="checkbox" data-lw="meters.on"><span>Track world mood meters (set per event book)</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="meters.shape"><span>Let the mood shape the mix (tense = more World, Rumor and dangerous events)</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="meters.line"><span>Add a short "World mood" line to the prompt</span></label>
-                <div class="lw-row"><span>Meters ease back 1 point every … rounds</span><input class="text_pole lw-num" type="number" min="1" max="50" data-lw="meters.driftEvery"></div>
-
-                <h4>Generated events</h4>
-                <div class="lw-row"><span>Approve events before the model sees them</span>
-                    <select class="text_pole lw-sel" data-lw="approve"><option value="off">No</option><option value="generated">Generated ones</option><option value="all">All automatic ones</option></select></div>
-                <label class="checkbox_label"><input type="checkbox" data-lw="repeatCheck"><span>Retry once when a generated event is too close to a recent one</span></label>
-                <label class="checkbox_label"><input type="checkbox" data-lw="generation"><span>Let the model write new events (one short extra request per event)</span></label>
-                <div class="lw-row"><span>Connection</span><select class="text_pole lw-sel" id="lw_profile" data-lw="genProfile"></select></div>
-                <div class="lw-row"><span>Generated share when a book has events too (%)</span><input class="text_pole lw-num" type="number" min="0" max="100" data-lw="genShare"></div>
-                <div class="lw-row"><span>Recent messages it reads</span><input class="text_pole lw-num" type="number" min="0" max="30" data-lw="genContext"></div>
-                <div class="lw-row"><span>Max tokens for the request</span><input class="text_pole lw-num" type="number" min="100" max="4000" data-lw="genTokens"></div>
-
-                <h4>Per-tag mix</h4>
-                <small class="lw-muted">For cards with a tag: how often events come, tier weights, or no events at all. The first matching row wins; empty fields use the defaults above.</small>
-                <div id="lw_tag_rows"></div>
-                <div class="menu_button menu_button_icon" id="lw_tag_add"><i class="fa-solid fa-plus"></i> Add a tag</div>
-
-                <h4>Prompt</h4>
-                <div class="lw-row"><span>Injection depth</span><input class="text_pole lw-num" type="number" min="0" max="50" data-lw="depth"></div>
-                <label class="checkbox_label"><input type="checkbox" data-lw="historyLine"><span>Remind the model of recent finished events (titles only)</span></label>
-                <div class="lw-row"><span>How many</span><input class="text_pole lw-num" type="number" min="1" max="10" data-lw="historySize"></div>
-                <small class="lw-muted">Book events: entries titled <code>Event · News · Title</code>, <code>Event · World · Moderate · Title</code> etc., with <code>Breaking:</code>, <code>Developing:</code>, <code>Resolved:</code> and optional <code>When:</code>, <code>Needs:</code>, <code>Not with:</code>, <code>Follow-up:</code>, <code>Follow-up only:</code> lines. See the README.</small>
+                <div class="lw-p-groups">
+                ${group('show', 'fa-display', 'Display', 'Ticker and pop-ups', `
+                    ${check('ticker', 'Ticker of current events above the chat')}
+                    ${check('tickerMobile', '…on phones too')}
+                    ${check('toast', 'Pop-up when an event starts')}
+                    ${check('trackerScene', "Show events in Tracker Styles' Scene tab")}
+                `)}
+                ${group('pace', 'fa-gauge-high', 'Pacing', 'How often events come and how long they last', `
+                    ${row('A new event about once every … replies', num('everyN', 1, 200))}
+                    ${row('At least … replies between new events', num('minGap', 0, 100))}
+                    ${row('One for sure after … replies without one (0 = off)', num('maxGap', 0, 300), 'If this many replies go by with no new event, one starts for sure. 0 = no limit.')}
+                    ${row('Background events at the same time (at most)', num('maxActive', 1, 5))}
+                    ${row('Event length', `<select class="text_pole lw-sel" data-lw="length" data-type="number"><option value="0.6">Short</option><option value="1">Normal</option><option value="1.6">Long</option></select>`)}
+                `)}
+                ${group('mix', 'fa-layer-group', 'Event mix', 'Tiers, weights and world severity', `
+                    ${sub('Tiers · weight')}
+                    ${tierRows}
+                    ${row('Replies between cosmic events (at least)', num('tiers.cosmic.minApart', 0, 2000))}
+                    ${sub('World event severity · weight')}
+                    ${sevRows}
+                    ${check('reachScene', 'Let dangerous and cosmic events reach the scene on their own')}
+                `)}
+                ${group('hold', 'fa-pause', 'Scene sense', "Hold events while a scene shouldn't be interrupted", `
+                    ${note('Holds new events (and hides current ones from the prompt) while a scene shouldn\'t be interrupted. Story hooks are never hidden.')}
+                    ${row('Intimate scenes', holdSel('intimate'))}
+                    ${row('Fights and danger', holdSel('combat'))}
+                    ${check('hold.hide', 'Hide current background events from the prompt while held')}
+                    ${check('hold.useTracker', "Use Tracker's state of dress as a sign of an intimate scene")}
+                    ${row('Messages to look at', num('hold.scan', 1, 6))}
+                    ${row('Keyword hits needed', num('hold.minHits', 1, 20))}
+                    <details class="lw-p-keywords"><summary>Keywords</summary>
+                        <label>Intimate (comma-separated; a word matches anything starting with it)</label>
+                        <textarea class="text_pole" rows="3" data-lw="hold.keywords.intimate"></textarea>
+                        <label>Fights and danger</label>
+                        <textarea class="text_pole" rows="3" data-lw="hold.keywords.combat"></textarea>
+                        <div class="lw-p-tools"><span class="lw-p-link" id="lw_kw_reset"><i class="fa-solid fa-rotate-left"></i> Reset keywords</span></div>
+                    </details>
+                `)}
+                ${group('story', 'fa-clock', 'Story and time', 'Tracker awareness, time skips, follow-ups', `
+                    ${check('timeAware', "Match the story's time, season and weather (from Tracker)")}
+                    ${check('avoidPresent', 'Keep events away from characters who are in the scene (from Tracker)')}
+                    ${sub('Time skips')}
+                    ${check('timeSkip.on', "Move the world on when Tracker's clock jumps ahead")}
+                    ${row('Counts as a skip from … hours', num('timeSkip.minHours', 1, 240))}
+                    ${sub('Follow-ups')}
+                    ${row('Chance an event leads to a follow-up (%)', num('followChance', 0, 100))}
+                    ${row('Follow-up comes … to … replies later', `<span class="lw-p-pair">${num('followMin', 1, 200)}${num('followMax', 1, 400)}</span>`)}
+                `)}
+                ${group('lore', 'fa-book', 'Lorebooks and history', 'Cast from your books; recording big events', `
+                    ${check('lore.on', "Give generated events people, groups and places from the chat's lorebooks")}
+                    ${check('lore.recurring', 'Remember who turns up, and let them come back')}
+                    ${row("Cast events about your persona's own people (%)", num('personaShare', 0, 100))}
+                    ${note('Book events can use <code>{{ally}}</code>, <code>{{enemy}}</code>, <code>{{person}}</code>, <code>{{org}}</code>, <code>{{place}}</code> and <code>{{close}}</code> (someone from a cast member\'s "Key people").')}
+                    ${sub('Lasting history')}
+                    ${row('When a big event ends', `<select class="text_pole lw-sel" data-lw="record.mode"><option value="ask">Offer to record it</option><option value="auto">Record it automatically</option><option value="off">Don't record</option></select>`)}
+                    ${row('Counts as big from', `<select class="text_pole lw-sel" data-lw="record.min"><option value="moderate">World · Moderate</option><option value="dangerous">World · Dangerous</option></select>`)}
+                    ${note('Cosmic events and story hooks always count. Recorded history becomes a keyword entry ("History · …") in the lorebook you choose.')}
+                `)}
+                ${group('mood', 'fa-temperature-half', 'World mood', 'Meters set per event book', `
+                    ${check('meters.on', 'Track world mood meters (set per event book)')}
+                    ${check('meters.shape', 'Let the mood shape the mix (tense = more World, Rumor and dangerous events)')}
+                    ${check('meters.line', 'Add a short "World mood" line to the prompt')}
+                    ${row('Meters ease back 1 point every … rounds', num('meters.driftEvery', 1, 50))}
+                `)}
+                ${group('conn', 'fa-plug', 'Connection', 'Profile and completion preset for generated events', `
+                    ${row('Connection profile', '<select class="text_pole lw-sel" id="lw_profile" data-lw="genProfile"></select>')}
+                    <div class="lw-p-row" id="lw_preset_row"><span class="lw-p-label">Completion preset</span><select class="text_pole lw-sel" id="lw_preset" data-lw="genPreset"></select></div>
+                    <div class="lw-p-note" id="lw_conn_note"></div>
+                `)}
+                ${group('gen', 'fa-feather-pointed', 'Generated events', 'Let the model write new events', `
+                    ${check('generation', 'Let the model write new events (one short extra request per event)')}
+                    ${row('Approve events before the model sees them', `<select class="text_pole lw-sel" data-lw="approve"><option value="off">No</option><option value="generated">Generated ones</option><option value="all">All automatic ones</option></select>`)}
+                    ${check('repeatCheck', 'Retry once when a generated event is too close to a recent one')}
+                    ${row('Generated share when a book has events too (%)', num('genShare', 0, 100))}
+                    ${row('Recent messages it reads', num('genContext', 0, 30))}
+                    ${row('Max tokens for the request', num('genTokens', 100, 4000))}
+                `)}
+                ${group('tags', 'fa-tags', 'Per-tag mix', 'Different pacing or tiers for tagged cards', `
+                    ${note('For cards with a tag: how often events come, tier weights, or no events at all. The first matching row wins; empty fields use the defaults.')}
+                    <div id="lw_tag_rows"></div>
+                    <div class="lw-p-row lw-p-add"><div class="menu_button lw-p-new" id="lw_tag_add"><i class="fa-solid fa-plus"></i><span>Add a tag</span></div></div>
+                `)}
+                ${group('prompt', 'fa-terminal', 'Prompt', 'Injection depth and recent history', `
+                    ${row('Injection depth', num('depth', 0, 50))}
+                    ${check('historyLine', 'Remind the model of recent finished events (titles only)')}
+                    ${row('How many', num('historySize', 1, 10))}
+                `)}
+                </div>
+                <div class="lw-p-hint">Open from the wand menu, the ticker, or <code>/lw</code>. Book events are entries titled <code>Event · News · Title</code> or <code>Event · World · Moderate · Title</code>; see the README for the <code>Breaking:</code> / <code>Developing:</code> / <code>Resolved:</code> lines.</div>
             </div>
         </div>
     </div>`;
     $('#extensions_settings2').append(html);
     const root = $('.lw-settings');
-    $('#lw_profile').html(profileOptions().map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join(''));
+    renderConnection();
     const get = path => path.split('.').reduce((o, k) => o?.[k], settings);
     const set = (path, v) => { const ks = path.split('.'); const last = ks.pop(); ks.reduce((o, k) => o[k], settings)[last] = v; };
     const fill = () => root.find('[data-lw]').each(function () {
@@ -249,9 +381,19 @@ function addSettingsPanel() {
         set(path, v);
         saveSettings();
         refresh();
+        renderPanelCard();
+    });
+    root.on('change', '#lw_profile, #lw_preset', function () {
+        if (this.id === 'lw_profile') {
+            const info = connectionInfo(settings.genProfile);
+            const cur = settings.genPreset ?? '';
+            if (cur && cur !== PROFILE_PRESET && !(info?.names ?? []).includes(cur)) { settings.genPreset = ''; saveSettings(); }
+        }
+        renderConnection();
     });
     $('#lw_kw_reset').on('click', () => { settings.hold.keywords = { ...DEFAULT_KEYWORDS }; saveSettings(); fill(); });
-    $('#lw_open').on('click', openPopup);
+    $('#lw_open').on('click', () => { if (hasChat()) openPopup(); });
+    renderPanelCard();
 
     renderTagRows();
     $('#lw_tag_add').on('click', () => { settings.tagProfiles.push({ tag: '', everyN: '', weights: {}, quiet: false }); saveSettings(); renderTagRows(); });
@@ -273,7 +415,8 @@ function addSettingsPanel() {
         saveSettings();
         renderTagRows();
     });
-    root.find('.inline-drawer-toggle').on('click', () => { $('#lw_profile').html(profileOptions().map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('')).val(settings.genProfile); renderTagRows(); });
+    root.find('.inline-drawer-toggle').on('click', () => { renderConnection(); renderTagRows(); });
+    root.find('.lw-p-group[data-g="conn"]').on('toggle', function () { if (this.open) renderConnection(); });
 }
 
 // ───────────────────────────── slash command ─────────────────────────────
@@ -340,12 +483,13 @@ function refresh() {
     updateMenuBadge();
     renderTicker();
     refreshWorkspace();
+    renderPanelCard();
 }
 
 jQuery(async () => {
     try {
         loadSettings();
-        hooks.changed = () => { updateMenuBadge(); renderTicker(); refreshWorkspace(); refreshDock(); };
+        hooks.changed = () => { updateMenuBadge(); renderTicker(); refreshWorkspace(); refreshDock(); renderPanelCard(); };
         addSettingsPanel();
         addMenuItem();
         registerSlashCommand();

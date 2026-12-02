@@ -56,6 +56,8 @@ const DEFAULTS = Object.freeze({
     genContext: 6,
     genTokens: 400,
     genProfile: '',
+    /** completion preset for generated events: '' = none (API defaults), PROFILE_PRESET = the profile's own, else a preset name */
+    genPreset: '',
     ticker: true,
     timeAware: true,
     avoidPresent: true,
@@ -610,11 +612,27 @@ function recentStory(n) {
         .join('\n');
 }
 
+/** genPreset value meaning "use the preset saved in the connection profile". */
+export const PROFILE_PRESET = '@profile';
+
 async function callModel(systemPrompt, prompt) {
     const c = ctx();
-    const profile = settings.genProfile;
-    if (profile && c.ConnectionManagerRequestService) {
-        const res = await c.ConnectionManagerRequestService.sendRequest(profile, `${systemPrompt}\n\n${prompt}`, settings.genTokens, { includePreset: false, stream: false, extractData: true });
+    const profileId = settings.genProfile;
+    if (profileId && c.ConnectionManagerRequestService) {
+        const preset = settings.genPreset ?? '';
+        const opts = { includePreset: !!preset, stream: false, extractData: true };
+        const send = () => c.ConnectionManagerRequestService.sendRequest(profileId, `${systemPrompt}\n\n${prompt}`, settings.genTokens, opts);
+        let pending;
+        const list = c.extensionSettings?.connectionManager?.profiles;
+        const i = preset && preset !== PROFILE_PRESET && Array.isArray(list) ? list.findIndex(p => p.id === profileId) : -1;
+        if (i >= 0) {
+            // sendRequest reads the profile synchronously before its first await, so a copy carrying our preset
+            // is swapped in for that moment only and the saved profile is put straight back.
+            const real = list[i];
+            list[i] = { ...real, preset };
+            try { pending = send(); } finally { list[i] = real; }
+        } else pending = send();
+        const res = await pending;
         return typeof res === 'string' ? res : (res?.content ?? res?.text ?? '');
     }
     return c.generateRaw({ prompt, systemPrompt, responseLength: settings.genTokens, trimNames: false });
