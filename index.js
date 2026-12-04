@@ -23,7 +23,7 @@ import {
 } from './core.js';
 import { invalidateLore } from './lore.js';
 import { openWorkspace, refreshWorkspace, editBook, closeWorkspace, sceneHtml, sceneSig, refreshDock } from './ws.js';
-import { checkTimeSkip, applyTimeSkip } from './core.js';
+import { checkTimeSkip, applyTimeSkip, defaultsFor } from './core.js';
 
 const openPopup = (section = null) => openWorkspace(typeof section === 'string' ? section : null);
 
@@ -364,7 +364,7 @@ function addSettingsPanel() {
     const set = (path, v) => { const ks = path.split('.'); const last = ks.pop(); ks.reduce((o, k) => o[k], settings)[last] = v; };
     const fill = () => root.find('[data-lw]').each(function () {
         const v = get(this.dataset.lw);
-        if (this.type === 'checkbox') this.checked = !!v; else this.value = String(v ?? '');
+        if (this.type === 'checkbox') this.checked = !!v; else this.value = String(v ?? defaultsFor(this.dataset.lw) ?? '');
     });
     fill();
     root.on('change', '[data-lw]', function () {
@@ -374,8 +374,8 @@ function addSettingsPanel() {
         else if (this.type === 'number' || this.dataset.type === 'number') {
             v = Number(this.value);
             if (!Number.isFinite(v)) v = get(path);
-            if (this.min !== '') v = Math.max(Number(this.min), v);
-            if (this.max !== '') v = Math.min(Number(this.max), v);
+            if (this.type === 'number' && this.min !== '') v = Math.max(Number(this.min), v);
+            if (this.type === 'number' && this.max !== '') v = Math.min(Number(this.max), v);
             this.value = String(v);
         } else v = this.value;
         set(path, v);
