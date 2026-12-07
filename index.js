@@ -24,6 +24,7 @@ import {
 import { invalidateLore } from './lore.js';
 import { openWorkspace, refreshWorkspace, editBook, closeWorkspace, sceneHtml, sceneSig, refreshDock } from './ws.js';
 import { checkTimeSkip, applyTimeSkip, defaultsFor } from './core.js';
+import { currentMeters } from './meters.js';
 
 const openPopup = (section = null) => openWorkspace(typeof section === 'string' ? section : null);
 
@@ -54,7 +55,26 @@ function tickProgress(p) {
     return `<span class="lw-tick lw-prog-tick" title="${esc(step)}${p.note ? ` · ${esc(p.note)}` : ''}"><i class="fa-solid fa-feather-pointed fa-beat-fade"></i>Writing ${esc(p.label)}… <small data-lw-since="${p.started}"></small></span>`;
 }
 
+// Tell other extensions (Yggdrasil's world band) that something changed: events, the writing progress,
+// the chat, or a setting. Everything that changes goes through renderTicker, so this is the one place.
+// Several changes in a row become one event.
+let announceTimer = 0;
+function announce() {
+    if (announceTimer) return;
+    announceTimer = setTimeout(() => { announceTimer = 0; document.dispatchEvent(new CustomEvent('livingworld:changed')); }, 50);
+}
+
+/** This chat's meters, [{ id, label, low, high, start, tension, value }]. [] when meters are off, there's
+ *  no chat, or the event books for this chat haven't loaded yet (so a chat switch never shows the last chat's). */
+function metersNow() {
+    if (!settings.enabled || !settings.meters?.on || !hasChat()) return [];
+    const cfg = getBookCfg();
+    if (!cfg || cfg.chat !== ctx().getCurrentChatId?.()) return [];
+    return currentMeters(cfg.meters ?? []).map(m => ({ id: m.id, label: m.label, low: m.low, high: m.high, start: m.start, tension: m.tension, value: m.value }));
+}
+
 function renderTicker() {
+    announce();
     const st = hasChat() ? getState() : null;
     const prog = getProgress();
     const show = settings.enabled && settings.ticker && st && (st.active.length || st.pending?.length || isGenerating() || (prog?.done && prog.done !== 'ok'));
@@ -526,6 +546,8 @@ jQuery(async () => {
             open: openPopup, roll: startEvent, editBook, state: getState, settings: () => settings,
             injection: () => buildInjection(getState()), scene: sceneState, now: storyNow, present: presentNames,
             sceneHtml, sceneSig,
+            // for Yggdrasil's world band
+            meters: metersNow, generating: () => isGenerating(), progress: () => getProgress() ?? null,
         };
         console.log(LOG, 'ready');
     } catch (err) {

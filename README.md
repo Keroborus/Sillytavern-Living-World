@@ -192,9 +192,20 @@ For cards with a given tag, you can set a different rate, different tier weights
 Open it from **Event books → Settings** in the Living World window, or with the **Living World** button on a book's page in Lorekeeper. It edits the book's notes and its `livingWorld` settings, so you don't have to touch the JSON.
 
 ## Generated events
-When this is on, a short side request writes a new event of the chosen tier. It uses the chat's API, or a separate connection profile chosen in Settings; a cheap, fast model is plenty. Generated events can suggest a follow-up of their own, and a good one can be kept with **Save to book**. It uses the setting (the event books' notes, or the chat's setting brief), the cast and the last few messages. If the reply isn't usable, a book event is used instead.
+When this is on, a short side request writes a new event of the chosen tier. It uses the chat's API, or a separate connection profile (see **Connection** below); a cheap, fast model is plenty. Generated events can suggest a follow-up of their own, and a good one can be kept with **Save to book**. It uses the setting (the event books' notes, or the chat's setting brief), the cast and the last few messages. If the reply isn't usable, a book event is used instead.
 
 While the model writes, a **Writing an event…** card shows in the window and the Scene tab, and a chip in the ticker: what kind of event it is, each step (reading your lore and the scene, writing it, checking it against recent events), and the time so far. After about 40 seconds it says the model may be slow; you can keep chatting. **Stop** throws away whatever comes back. If it fails, the card says why for a few seconds.
+
+### Connection
+In Settings → **Connection**:
+- **Connection profile:** **Same as the chat**, or one of your Connection Manager profiles. Only Chat Completion and Text Completion profiles can be used. Profiles SillyTavern won't send through are still listed, greyed out with the reason. The usual one is **no API saved**: the profile was saved with the API field unticked. To fix it, select it in Connection Profiles, click Update, tick **API** and save.
+- **Completion preset** (needs a profile):
+  - **None: API defaults** is the default.
+  - **The profile's own** uses the preset saved in the profile.
+  - Or pick a preset by name. The list shows the presets that fit the profile's API: Chat Completion presets for a chat completion profile, Text Completion presets for a text completion one.
+  - A chat completion preset only lends its generation settings (temperature and the like), not its prompts.
+  - The chosen preset is used only for Living World's own requests. Your saved profile isn't changed.
+- A line under the two shows what generated events will use, e.g. `Chat completion · z-ai/glm-5.3 · preset: Default`.
 
 ## How often
 A roll happens after each reply once the minimum gap has passed: about 1 in N (Settings, or the card's per-tag mix). If a roll comes up empty (generation failed and no book event fits that tier), it tries another tier, up to three in all. **One for sure after … replies** (default 25, 0 = off) guarantees an event once that many rounds go by without one. The footer of Happening now shows how long it's been, and whether it's resting or overdue.
@@ -207,5 +218,34 @@ In order: this chat's own list (in the Living World window), then the Author's N
 - **Slash commands:** `/lw`, `/lw roll world:dangerous gen`, `/lw roll cast book`, `/lw pull [title]`, `/lw end`, `/lw hold on|off|auto`, `/lw pause`, `/lw resume`, `/lw skip overnight`, `/lw float`, `/lw status`.
 - **Ticker:** a strip above the chat (under the Top Info Bar) showing current events. Click it to open the window.
 - **Settings:** Extensions → Living World.
+  - A **This chat** card at the top shows On, Off or **Held** (scene sense is holding events). It also has chips for the events running now and any waiting for your OK, a short status line, and **Open for this chat**.
+  - The settings below the card are in groups you can fold: Display, Pacing, Event mix, Scene sense, Story and time, Lorebooks and history, World mood, Connection, Generated events, Per-tag mix and Prompt.
 
 State is saved per chat in `chat_metadata.livingWorld`.
+
+## For other extensions
+Living World puts a small read-only API on `window.LivingWorld`. Yggdrasil's world band (3.78 and later) uses it to show world mood and off-screen events.
+
+- `state()`: this chat's state, with `active` events (`{ id, title, tier, severity, stage, pulled, text: { breaking, developing, resolved } }`), `pending` events awaiting approval, and `meters` (`{ id: value }`).
+- `settings()`: the settings, e.g. `enabled` and `meters.on`.
+- `meters()`: this chat's world mood meters as `[{ id, label, low, high, start, tension, value }]`, built from the event books' definitions.
+  - It returns `[]` when Living World or meters are off, no chat is open, or this chat's event books haven't loaded yet. That last case stops a chat switch from briefly showing the previous chat's meters.
+  - Like the window, it fills in a meter's start value if the chat has none yet.
+- `generating()`: `true` while a side request is writing an event.
+- `progress()`: the "Writing an event…" progress shown in the ticker, or `null`.
+- `open()`: opens the Living World window.
+- Also: `roll`, `editBook`, `injection()`, `scene()`, `now()`, `present()`, `sceneHtml`, `sceneSig` (used by Tracker Styles' Scene tab).
+
+Whenever something changes, `document` gets a `livingworld:changed` event. That covers events starting, moving on or ending, approvals, writing progress, switching chats, the event books finishing loading, and panel settings. Changes within 50 ms come as a single event. It carries no details, so re-read `state()`, `meters()` and so on:
+
+```js
+document.addEventListener('livingworld:changed', () => {
+    const lw = window.LivingWorld;
+    if (!lw?.settings().enabled) return;
+    const events = lw.state()?.active ?? [];
+    const mood = lw.meters?.() ?? [];
+    // …
+});
+```
+
+The ticker's id, `#lw_ticker`, is stable, so other extensions can hide it when they show the events themselves.
