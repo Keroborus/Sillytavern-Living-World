@@ -5,7 +5,7 @@
  */
 
 import { world_info, selected_world_info, createWorldInfoEntry } from '../../../world-info.js';
-import { loreIndex, loreFor, fillLorePlaceholders, rememberPeople, recurringLines, invalidateLore } from './lore.js';
+import { loreIndex, loreFor, fillLorePlaceholders, rememberPeople, recurringLines, restingNames, invalidateLore } from './lore.js';
 import { normMeter, parseEffects, applyEffects, drift, tiltTier, tiltSeverity, meterPrompt, moodLine } from './meters.js';
 
 export const MODULE = 'LivingWorld';
@@ -53,7 +53,7 @@ const DEFAULTS = Object.freeze({
     reachScene: false,
     generation: true,
     genShare: 50,
-    genContext: 6,
+    genContext: 10,
     genTokens: 400,
     genProfile: '',
     /** completion preset for generated events: '' = none (API defaults), PROFILE_PRESET = the profile's own, else a preset name */
@@ -608,7 +608,7 @@ async function prepareBookText(src, cfg) {
 function recentStory(n) {
     const c = ctx();
     return (c.chat ?? []).filter(m => m && !m.is_system).slice(-n)
-        .map(m => `${m.is_user ? c.name1 : m.name}: ${String(m.mes ?? '').replace(/\s+/g, ' ').slice(0, 450)}`)
+        .map(m => `${m.is_user ? c.name1 : m.name}: ${String(m.mes ?? '').replace(/\s+/g, ' ').slice(0, 700)}`)
         .join('\n');
 }
 
@@ -685,7 +685,9 @@ export async function generateEvent(tier, severity, notes, cfg = bookCfg, seed =
     if (f.idea) focusLines.push(`The user's idea for it: ${f.idea}`);
     const brief = (st.brief || notes.join('\n') || chatMembers().map(ch => String(ch.scenario || ch.data?.scenario || '').slice(0, 500)).join('\n')).slice(0, 1500);
     const recent = [...st.active, ...(st.pending ?? []), ...st.history.slice(0, 8)].map(e => e.title).filter(Boolean);
-    const recurring = settings.lore?.recurring ? recurringLines(st, 6) : [];
+    const recurring = settings.lore?.recurring ? recurringLines(st, 6, { rested: true }) : [];
+    // people used in recent events rest, unless the user asked for them by name
+    const resting = restingNames(st).filter(n => n !== f.person && !lore.names.includes(n));
     const meterDefs = settings.meters?.on ? (cfg.meters ?? []) : [];
     const mood = meterDefs.length ? meterPrompt(meterDefs) : '';
     const kind = tier === 'world' ? `World event (${severity})` : TIER_LABEL[tier];
@@ -694,24 +696,34 @@ export async function generateEvent(tier, severity, notes, cfg = bookCfg, seed =
         : f.persona
             ? `${c.name1} is the user's character. The event concerns their people, not them: ${c.name1} takes no part in it and nothing is decided for them.`
             : `${c.name1} is the user's character. Never involve, mention or target ${c.name1}.`;
+    const story = recentStory(settings.genContext);
+    const loose = tier === 'news' || tier === 'cosmic';
+    const storyRule = !story ? ''
+        : f.scene ? 'The event must follow from what is happening in the story above.'
+        : loose ? 'Where you can, tie the event to the story above: something it mentions, a consequence of it, or something the cast would care about. It still happens elsewhere.'
+        : 'The event must grow out of the story above: a consequence of something that just happened, or about a person, place, group or thing it mentions, or something that will matter to the cast soon. It still happens elsewhere, off-screen.';
+    const task = `TASK: Write one new ${f.scene ? '' : 'off-screen '}event for this story. Type: ${kind}. ${cfg.briefs?.[tier] || TIER_BRIEF[tier]}${tier === 'world' ? ' ' + (cfg.severity?.[severity] || SEVERITY_BRIEF[severity]) : ''}`;
     const prompt = [
+        task,
         brief ? `Setting:\n${brief}` : '',
         cast.length ? `Cast (they may appear in the event): ${cast.join(', ')}` : '',
         present.length && !f.scene && !f.cast ? `In the current scene right now: ${present.join(', ')}. Keep them out of this event; it happens elsewhere, among other people.` : '',
         present.length && (f.scene || f.cast) ? `In the current scene right now: ${present.join(', ')}.` : '',
         userRule,
-        `Lorebooks linked to this story (hints for era and setting): ${linkedBooks().join(', ')}`,
+        `Lorebook titles, for era and setting only (do not take characters from these titles): ${linkedBooks().join(', ')}`,
         now?.known ? `Story time now: ${now.time}${now.location ? `. Place: ${now.location}` : ''}${now.weather ? `. Weather: ${now.weather}` : ''}. Fit the event to the season and time of day.` : '',
         mood,
-        lore.lines.length ? `From this story's lore (use what fits, at most two of them, and keep them true to these notes):\n${lore.lines.join('\n')}` : '',
-        recurring.length ? `People who have turned up in recent events (you may bring one back if it fits naturally; don't contradict what happened): ${recurring.join('; ')}` : '',
-        `Recent story, for tone and continuity only (the event happens elsewhere):\n${recentStory(settings.genContext) || '(none yet)'}`,
+        lore.lines.length ? `People and places to use (at most two of them; keep them true to these notes). Prefer these over famous characters you know:\n${lore.lines.join('\n')}` : '',
+        recurring.length ? `People from earlier events who may return if it fits naturally (don't contradict what happened): ${recurring.join('; ')}` : '',
+        resting.length ? `Do NOT use these people; they were in recent events: ${resting.join(', ')}` : '',
         recent.length ? `Already happened recently; don't repeat or continue these: ${recent.join('; ')}` : '',
         avoid ? `Your last idea was too close to "${avoid}". Write something clearly different in subject, place and people.` : '',
         seed ? `This is a FOLLOW-UP to an earlier event, "${seed.from.title}": ${seed.from.outcome}${seed.idea ? `\nIdea for the follow-up: ${seed.idea}` : ''}` : '',
         focusLines.length ? `Focus:\n- ${focusLines.join('\n- ')}` : '',
-        `Write one new ${f.scene ? '' : 'off-screen '}event. Type: ${kind}. ${cfg.briefs?.[tier] || TIER_BRIEF[tier]}${tier === 'world' ? ' ' + (cfg.severity?.[severity] || SEVERITY_BRIEF[severity]) : ''}`,
-        f.scene ? 'Rules: present tense; one or two sentences per line; concrete names and places that fit the setting; leave room for the characters to respond.' : 'Rules: present tense; one or two sentences per line; concrete names and places that fit the setting; self-contained, with no open mystery the cast has to solve; do not mention the user\'s character.',
+        `What is happening in the story right now (most recent last):\n${story || '(nothing yet)'}`,
+        storyRule,
+        task,
+        f.scene ? 'Rules: present tense; one or two sentences per line; concrete names and places that fit the setting; leave room for the characters to respond.' : 'Rules: present tense; one or two sentences per line; concrete names and places that fit the setting; nothing the cast must drop everything to solve; do not mention the user\'s character.',
         'Answer in exactly this format and nothing else:\nTITLE: <2 to 5 words>\nBREAKING: <what is happening right now>\nDEVELOPING: <how it moves on a little later, or NONE>\nRESOLVED: <how it ends, is settled, or fizzles out, in one sentence>\nFOLLOW-UP: <a type (News, Rumor, Cast, World or Cosmic) and a one-sentence idea for a related event that could happen later, or NONE>'
             + (meterDefs.length ? `\nEFFECTS: <how this event moves the world mood, e.g. "${meterDefs[0].label} +10", using only these names: ${meterDefs.map(d => d.label).join(', ')}; changes of 5 to 15, or NONE>` : ''),
     ].filter(Boolean).join('\n\n');

@@ -142,7 +142,7 @@ function fits(item, cfg, { allowCast = false } = {}) {
     if (!allowCast && castList().some(cn => lc(cn) === n || firstName(n) === lc(cn) || lc(cn).startsWith(firstName(n) + ' '))) return false;
     const st = getState();
     const mem = st?.npcs?.[item.name];
-    if (mem && worldTurn(st) - mem.lastTurn < 12) return false;
+    if (mem && worldTurn(st) - mem.lastTurn < REST_ROUNDS) return false;
     return true;
 }
 
@@ -270,8 +270,19 @@ export async function rememberPeople(st, ev, extraNames = []) {
 }
 
 /** "Wong (Hong Kong incursion, 12 replies ago)" for people seen in this chat's events. */
-export function recurringLines(st, limit = 6) {
+export const REST_ROUNDS = 12;
+
+/** People who appeared in this chat's events within the last REST_ROUNDS rounds. They rest before they can return. */
+export function restingNames(st, gap = REST_ROUNDS) {
+    const now = worldTurn(st);
+    return Object.entries(st?.npcs ?? {}).filter(([, m]) => now - m.lastTurn < gap).map(([name]) => name);
+}
+
+/** rested: only people whose rest is over (for the generator, so a fresh face isn't invited straight back). */
+export function recurringLines(st, limit = 6, { rested = false } = {}) {
+    const resting = rested ? new Set(restingNames(st)) : null;
     return Object.entries(st?.npcs ?? {})
+        .filter(([name]) => !resting || !resting.has(name))
         .sort((a, b) => b[1].lastTurn - a[1].lastTurn)
         .slice(0, limit)
         .map(([name, m]) => { const ago = worldTurn(st) - m.lastTurn; return `${name} (${m.titles.join('; ')}${ago > 0 ? `, ${ago} rounds ago` : ', just now'}${m.where && st.shared ? `, with ${m.where}` : ''})`; });
